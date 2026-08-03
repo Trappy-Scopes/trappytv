@@ -63,7 +63,7 @@ tv = TrappyTV(
     cell,
     width=1000, height=1000,           # main figure pixel size
     default_xycols=("x_unrefined", "y_unrefined"),
-    filtered_columns={                  # overlay trajectories (view_split only)
+    filtered_columns={                  # overlay trajectories (all view modes)
         "filtered":     ["xf",       "yf"     ],
         "denoised":     ["xf_11Hz",  "yf_11Hz"],
         "anti-aliased": ["xf_3Hz",   "yf_3Hz" ],
@@ -75,14 +75,11 @@ tv = TrappyTV(
     ],
     hover_builder=None,                 # callable(columns) -> list[(label, spec)]
     hover_columns=["split", "frame", "particle"],
+    compute_hists=True,                 # set False to skip histogram row entirely
 )
 ```
 
-The right-column width equals `width`; side-panel heights are computed automatically so both columns reach the same total pixel height.
-
-### `figs_width` is not a parameter
-
-The right column (histograms + side panels) is always `width` pixels wide. There is no separate `figs_width` argument.
+The right-column width equals `width`; side-panel heights are computed automatically so both columns reach the same total pixel height. When `compute_hists=False` the histogram row is omitted from the layout and no per-split histogram data is pre-computed, which speeds up the initial render significantly for large datasets.
 
 ---
 
@@ -90,13 +87,17 @@ The right column (histograms + side panels) is always `width` pixels wide. There
 
 The widget is a two-column layout:
 
-**Left column** — logo · X/Y/Color dropdowns · Alpha/Size/Split sliders · Raw-glyph and trap/FOV checkboxes · (optional) overlay checkboxes + sliders · main trajectory figure.
+**Left column** — logo · X/Y/Color dropdowns · Alpha/Size/Split sliders · Raw-glyph checkboxes · Trap/FOV checkboxes + (ensemble) FOV scope selector · (if `filtered_columns`) overlay checkboxes + size/alpha sliders · main trajectory figure.
 
-**Right column** — text info div · histogram row (5 figures) · per-panel [dropdown + size/alpha sliders + figure] repeated for each side panel.
+**Right column** — text info div · (if `compute_hists=True`) histogram row · per-panel [dropdown + size/alpha sliders + figure] repeated for each side panel.
 
 ### Histogram row
 
-Five histogram figures sit above the side panels. The first two show sub-pixel bias (fractional part of `x_unrefined` / `y_unrefined`). Figures 3–5 show residuals between raw and each filtered column (e.g. `xf − x_unrefined`). Histograms update per split alongside the main figure when the split slider moves. Empty histograms are rendered as blank placeholders.
+One histogram figure per column in `hist_cols` (defaults to the first 5 numeric columns). Global bin edges are computed once from the full dataframe; per-split counts are pre-computed in Python, serialised into the split-slider JS callback, and swapped in without any Python round-trip. This makes the slider fast even with many splits. Pass `compute_hists=False` to skip the row entirely.
+
+### FOV image (ensemble mode)
+
+In ensemble mode each scope has its own FOV. A dropdown next to the "FOV image" checkbox lets you pick which scope's image to overlay. The dropdown is populated from the eid keys in `cell.fov` and is only visible when a dict FOV is loaded.
 
 ---
 
@@ -114,9 +115,9 @@ tv.view_split(
 )
 ```
 
-Renders one split at a time. The split slider switches between splits live (pure JS). A `full_source` holding all splits is serialised once; the slider filters it client-side and rewrites the display source.
+Renders one split at a time. The split slider switches between splits live (pure JS). A `full_source` holding all splits is serialised once; the slider filters it client-side and rewrites the display source and all overlay sources.
 
-Filtered-column overlays (e.g. denoised, anti-aliased) are drawn as static non-interactive line + scatter glyphs. The checkboxes toggle their visibility. Overlay size and alpha are wired interactively via the overlay sliders.
+Filtered-column overlays are drawn as static non-interactive line + scatter glyphs. The checkboxes toggle their visibility. Overlay size and alpha are wired interactively via the overlay sliders.
 
 ---
 
@@ -132,7 +133,7 @@ tv.view_all(
 )
 ```
 
-Renders the full trajectory across all splits. A static grey line spans every point; the interactive scatter shows every `sample`-th row. The split slider and overlay checkboxes are disabled in this mode. Histograms are computed from the full dataframe.
+Renders the full trajectory across all splits. A static grey line spans every point; the interactive scatter shows every `sample`-th row. The split slider is disabled. Filtered-column overlays are drawn from the sampled df and are static (no per-split update). Histograms are computed from the full dataframe.
 
 ---
 
@@ -147,7 +148,7 @@ tv.view_ensemble(
 )
 ```
 
-Renders all particles across an ensemble. Each `(particle, scopeid)` pair gets a unique colour per split. The split slider switches the ensemble live. The first side panel shows a rolling-averaged speed trace per particle (rendered as `multi_line`). Overlay checkboxes are disabled in this mode. Requires `scopeid` and `particle` columns in the dataframe.
+Renders all particles across an ensemble. Each `(particle, scopeid)` pair gets a unique colour per split. The split slider switches the ensemble live and updates the main scatter, overlay sources, speed panel, and histograms. The first side panel shows a rolling-averaged speed trace per particle (`multi_line`). Filtered-column overlays are active and update with the split slider. Requires `scopeid` and `particle` columns in the dataframe.
 
 ---
 
@@ -160,10 +161,11 @@ Renders all particles across an ensemble. Each `(particle, scopeid)` pair gets a
 | Alpha / Size sliders | Main scatter appearance |
 | Raw line / Raw scatter | Toggle visibility of the primary glyphs |
 | Trap boundary / FOV image | Toggle trap-circle and FOV image overlays |
+| FOV scope selector | (Ensemble only) Pick which scope's FOV image to show |
 | Split slider | Switch split (live JS in `view_split` and `view_ensemble`) |
 | Panel dropdowns | Change the y-column shown in each side panel |
 | Panel Size / Alpha | Per-panel scatter appearance (live JS) |
-| Overlay checkboxes | Toggle filtered-column overlay visibility (`view_split` only) |
+| Overlay checkboxes | Toggle filtered-column overlay visibility (all modes) |
 | Overlay Size / Alpha | Overlay glyph appearance (live JS) |
 
 ---
@@ -187,19 +189,19 @@ The codebase is split into two files:
 - **`trappycore.py`** — `TrappyCore`: data loading, figure/widget creation, layout assembly, shared renderer helpers. No view logic.
 - **`trappytv.py`** — `TrappyTV(TrappyCore)`: hover system, overlay rendering, three view modes, histogram computation.
 - **`cellview.py`** — `CellView`: HDF5 reader, speed computation, column helpers.
-- **`extraplots.py`** — `subpix_hist`, `residual_hist`: histogram helper functions.
+- **`extraplots.py`** — `subpix_hist`, `residual_hist`: histogram helper functions (used internally; now superseded by the generalised histogram pipeline).
 
 ### TrappyCore responsibilities
 
 **Data** — `_load_cell` runs once, renames `gframe → gframe_`, resolves `split_values`. `self.df` is never mutated after this.
 
-**Figures** — `_build_figures` creates `self.fig` (main), `self.hist_figs` (list of 5), and `self.side_figs`. Placeholder invisible renderers (`self.scatter`, `self.line`) are created so wiring methods always have valid targets.
+**Figures** — `_build_figures` creates `self.fig` (main), `self.hist_figs` (one per `_hist_cols`, empty list when `compute_hists=False`), and `self.side_figs`. Placeholder invisible renderers (`self.scatter`, `self.line`) are created so wiring methods always have valid targets.
 
-**Widgets** — each widget group has a `_build_*` method. Build methods only create widget objects — no callbacks.
+**Widgets** — each widget group has a `_build_*` method. Build methods only create widget objects — no callbacks. `_build_fov_select` creates the ensemble FOV dropdown (disabled/invisible until `_add_fov` populates it).
 
 **Wiring** — each `_wire_*` method attaches JS callbacks to the *current* renderers. All wiring clears existing callbacks before adding new ones to prevent stacking across repeated view calls. All wiring runs inside `_finalize`, called at the end of every view method.
 
-**Layout** — `_build_layout` assembles the two-column layout. The right-column top spacer height is `self._controls_h`, derived from module-level `_H_*` constants shared with the `_figs_height` calculation.
+**Layout** — `_build_layout` assembles the two-column layout. The histogram row is only included when `self.hist_figs` is non-empty. The FOV scope selector (`fov_select`) sits in the same row as `trap_fov_checkboxes`.
 
 **Layout height constants** (tune in `trappycore.py` if alignment is off):
 
@@ -210,7 +212,7 @@ _H_ROW_CHECKBOX = 45   # CheckboxButtonGroup row
 _H_ROW_OVERLAY  = 60   # overlay checkboxes + sliders row
 _H_PANEL_CTRL   = 95   # per-panel control overhead (select + sliders)
 _H_TEXT_INFO    = 50   # text info div
-_H_HIST         = 140  # histogram row height
+_H_HIST         = 140  # histogram row height (excluded from figs_height calc when compute_hists=False)
 ```
 
 ### TrappyTV view construction
@@ -222,18 +224,28 @@ Every view method follows the same sequence:
 3. `_make_color_mapper(frame_col)` — creates a `LinearColorMapper` (not called in `view_ensemble`)
 4. `_render_glyphs(...)` — draws the main line + scatter; sets `self.line` and `self.scatter`
 5. `_render_sides(...)` — populates `self.other_scatters`
-6. `_precompute_split_hists()` + `_render_hists(...)` — builds and displays histogram row
-7. Set `self.frame_col` (used by `_wire_side_selects`)
-8. Build a `CustomJS` split callback if needed
-9. `_finalize(...)` — wires all callbacks and calls `display()`
+6. `_render_filtered_overlays(split_df)` — draws filtered-column overlays; populates `self.overlay_sources`
+7. `_precompute_split_hists()` + `_render_hists(...)` — builds and displays histogram row (no-op when `compute_hists=False`)
+8. `_add_fov()` — idempotent; adds FOV image renderer(s) to `self.fig`
+9. Set `self.frame_col` (used by `_wire_side_selects`)
+10. Build a `CustomJS` split callback if needed (must include `overlay_sources`, `split_values`)
+11. `_finalize(wire_checkboxes=True, ...)` — wires all callbacks and calls `display()`
 
 ### Adding a new view mode
 
 1. Add `view_<name>(self, ...)` following the sequence above.
-2. Pass `wire_checkboxes=True` to `_finalize` if overlay checkboxes should be active.
-3. Pass `disable_checkboxes=True` if they should be greyed out.
-4. The split slider is always present; pass `split_callback=None` to leave it inert, or `disable_split_slider=True` to disable it.
-5. When building a split-slider JS callback, pass `split_values=self.split_values` as a CustomJS arg and index it with the slider position: `const split_val = split_values[Math.round(cb_obj.value)]`.
+2. Always pass `wire_checkboxes=True` to `_finalize` so overlay checkboxes are active.
+3. The split slider is always present; pass `split_callback=None` to leave it inert, or `disable_split_slider=True` to disable it.
+4. When building a split-slider JS callback, always pass `split_values=self.split_values` and convert the slider position to a split value with `const split_val = split_values[Math.round(cb_obj.value)]`.
+5. Include `overlay_sources`, `overlay_xcols`, `overlay_ycols` in the callback args and update them on each slider change.
+
+### Histogram pipeline
+
+`_precompute_split_hists()` computes global bin edges from the full dataframe once (per column in `_hist_cols`), then counts per split using those fixed edges. This is much faster than recomputing edges per split. Data format: `{split_key: [{left, right, top}, ...]}`. `_render_hists()` creates one `ColumnDataSource` per figure and renders `quad` glyphs; the split callback swaps `source.data` client-side.
+
+### FOV controls
+
+`_add_fov()` is idempotent and handles both single-cell (one renderer → `self.fov_renderer`) and ensemble (one renderer per eid → `self._fov_renderers_dict`) modes. The "FOV image" checkbox and the `fov_select` dropdown are cross-wired in JS: the checkbox reads `fov_select.value` to decide which renderer to show/hide; the dropdown reads the checkbox state to decide whether to make the newly selected renderer visible.
 
 ### Hover system
 
@@ -245,11 +257,6 @@ Every view method follows the same sequence:
 
 ### Known bugs
 
-See the issue tracker. Major known issues at time of writing:
-
-- `view_ensemble` split slider JS callback does not use `split_values` for index lookup — produces empty data when split values are not `0, 1, 2, ...`
-- `_add_fov` crashes in ensemble mode when `self.fov` is a dict
-- `_prepare_ensemble` requires a `scopeid` column; single-cell data will raise `KeyError`
-- `_render_sides` background line may crash if `y_col` is missing from `background_df`
+- `_render_sides` background line will crash if `y_col` is missing from `background_df` — the guard only checks `frame_col`, not `y_col`
 - `_wire_xy_selects` passes the whole `fig` object to JS and indexes `fig.xaxis[0]` — axis label updates may be unreliable; use direct axis references as `_wire_side_selects` does
-- `view_ensemble` does not update `self.split_slider.value` or `self.split_no` to match the displayed split
+- `_prepare_ensemble` requires a `scopeid` column; single-cell data passed to `view_ensemble` will raise `KeyError`
