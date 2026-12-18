@@ -61,7 +61,7 @@ cell.keep_columns(cols)                   # drop unused columns (protected cols 
 ```python
 tv = TrappyTV(
     cell,
-    width=1000, height=1000,           # main figure pixel size
+    width=None, height=None,           # optional max size of the main figure (px)
     default_xycols=("x_unrefined", "y_unrefined"),
     filtered_columns={                  # overlay trajectories (all view modes)
         "filtered":     ["xf",       "yf"     ],
@@ -79,7 +79,7 @@ tv = TrappyTV(
 )
 ```
 
-The right-column width equals `width`; side-panel heights are computed automatically so both columns reach the same total pixel height. When `compute_hists=False` the histogram row is omitted from the layout and no per-split histogram data is pre-computed, which speeds up the initial render significantly for large datasets.
+The layout is responsive. The main figure is square and as large as fits the browser window (its width is capped at the window height minus the controls). `width` and `height` are optional upper bounds; pass them to keep the widget smaller. The right column takes the remaining width and the same height as the left column, so the side panels share that height. On narrow screens the right column wraps below the left one. When `compute_hists=False` the histogram row is omitted from the layout and no per-split histogram data is pre-computed, which speeds up the initial render significantly for large datasets.
 
 ---
 
@@ -201,18 +201,14 @@ The codebase is split into two files:
 
 **Wiring** — each `_wire_*` method attaches JS callbacks to the *current* renderers. All wiring clears existing callbacks before adding new ones to prevent stacking across repeated view calls. All wiring runs inside `_finalize`, called at the end of every view method.
 
-**Layout** — `_build_layout` assembles the two-column layout. The histogram row is only included when `self.hist_figs` is non-empty. The FOV scope selector (`fov_select`) sits in the same row as `trap_fov_checkboxes`.
+**Layout** — `_build_layout` assembles the two-column layout with Bokeh `sizing_mode`s instead of pixel sizes: widgets and histograms stretch to the column width, the main figure scales with its width at a 1:1 aspect ratio, and the side panels stretch to fill the right column's height. Two small CSS rules make the columns wrap on narrow screens and keep the main figure within the window height. The histogram row is only included when `self.hist_figs` is non-empty. The FOV scope selector (`fov_select`) sits in the same row as `trap_fov_checkboxes`.
 
-**Layout height constants** (tune in `trappycore.py` if alignment is off):
+**Layout constants** (in `trappycore.py`):
 
 ```python
-_H_ROW_SELECT   = 60   # selects row
-_H_ROW_SLIDER   = 60   # any slider row
-_H_ROW_CHECKBOX = 45   # CheckboxButtonGroup row
-_H_ROW_OVERLAY  = 60   # overlay checkboxes + sliders row
-_H_PANEL_CTRL   = 95   # per-panel control overhead (select + sliders)
-_H_TEXT_INFO    = 50   # text info div
-_H_HIST         = 140  # histogram row height (excluded from figs_height calc when compute_hists=False)
+_H_HIST         = 140  # histogram row height (omitted when compute_hists=False)
+_MIN_COL_WIDTH  = 420  # below this a column wraps under the other one
+_MIN_SIDE_H     = 120  # smallest height of a side panel
 ```
 
 ### TrappyTV view construction

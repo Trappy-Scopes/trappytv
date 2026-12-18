@@ -39,7 +39,7 @@ from bokeh.models import (
     ScaleBar,
     Select,
     Slider,
-    Spacer,
+    InlineStyleSheet,
 )
 from bokeh.palettes import Viridis256
 from bokeh.plotting import figure
@@ -62,18 +62,19 @@ _DEFAULT_SIDE_COLS: Tuple[Tuple[str, str], ...] = (
 )
 
 
-# ── Layout geometry constants ────────────────────────────────────────────────
-# Pixel heights of each widget row type as rendered by Bokeh.
-# Defined once here and used consistently in both __init__ (figs_height calc)
-# and _build_layout, so all sides are computed from the same constants.
-_H_ROW_SELECT   = 60   # logo + x/y/color selects row
-_H_ROW_SLIDER   = 60   # any slider row (main sliders or per-panel size/alpha)
-_H_ROW_CHECKBOX = 45   # CheckboxButtonGroup row
-_H_ROW_OVERLAY  = 60   # overlay checkboxes + sliders combined row
-_H_PANEL_CTRL   = 95   # per side-panel control overhead (select ~35 + slider row ~60)
-                           # kept for reference; not subtracted from figs_height
-_H_TEXT_INFO    = 50   # text information div at top of right column
-_H_HIST         = 140  # histogram row height
+# ── Layout constants ─────────────────────────────────────────────────────────
+# The layout is responsive: widths follow the browser / notebook cell, and the
+# right column takes its height from the left one. Only these few sizes are fixed.
+_H_HIST         = 140  # histogram row height (px)
+_MIN_COL_WIDTH  = 420  # below this a column wraps under the other one (px)
+_MIN_SIDE_H     = 120  # smallest height of a side panel (px)
+
+# Let the two columns wrap onto separate lines on narrow screens.
+_WRAP_ROW_CSS = ":host { flex-wrap: wrap; }"
+
+# Keep the square main figure (plus the ~210 px of controls above it) inside
+# the browser window, so the whole widget fits on screen without scrolling.
+_FIT_VIEWPORT_CSS = ":host { max-width: calc(100vh - 210px); }"
 
 
 # ── TrappyCore ────────────────────────────────────────────────────────────────
@@ -87,14 +88,11 @@ class TrappyCore:
     cell : object
         Provides ``cell.dfs["tracks"]`` (DataFrame with a ``gframe`` column)
         and ``cell.scopeid`` (string label).
-    width, height : int
-        Pixel dimensions of the main (left-column) figure.
-        The right column automatically matches:
-          ``_figs_width  = width``   — equal halves of total canvas width.
-          ``_figs_height = (height + 35) // n_side - _H_PANEL_CTRL``
-                         — each side panel sized so both columns are the same
-                           total height, accounting for text-info, hist row,
-                           and per-panel control overhead.
+    width, height : int, optional
+        Largest size in pixels of the main (left-column) figure. By default the
+        figure is as large as fits the browser window. It is always square and
+        shrinks on smaller screens. The right column takes the rest of the
+        width and the same height as the left column.
     filtered_columns : dict
         Mapping of label → [x_col, y_col] used to build overlay checkboxes.
         Pass ``{}`` (default) to suppress checkboxes.
@@ -112,8 +110,8 @@ class TrappyCore:
     def __init__(
         self,
         cell,
-        width: int = 1000,
-        height: int = 1000,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
         default_xycols: Sequence[str] = ("x", "y"),
         filtered_columns: dict = {},
         side_cols: Sequence[Tuple[str, str]] = _DEFAULT_SIDE_COLS,
@@ -126,12 +124,9 @@ class TrappyCore:
         self._load_cell(cell)
 
         # ── 2. Dimensions (stored for use in figure/layout builders) ──────────
-        self._width      = width
-        self._height     = height
-
-        # Right column is the same pixel width as the left — equal halves of
-        # the total canvas. Widgets inside scale to self._figs_width.
-        self._figs_width = width
+        # Optional cap on the main figure size; None means "fit the window".
+        caps = [v for v in (width, height) if v is not None]
+        self._max_size: Optional[int] = min(caps) if caps else None
 
         # Stored before _build_widgets so _build_selects can read them.
         self.default_xycols: list[str] = list(default_xycols)
@@ -162,36 +157,6 @@ class TrappyCore:
         # Ensemble FOV renderers: populated by _add_fov when self.fov is a dict.
         # Maps eid -> GlyphRenderer; empty for single-cell mode.
         self._fov_renderers_dict: dict = {}
-
-        # Total pixel height of the left-column widget rows above self.fig.
-        _has_overlay = bool(filtered_columns)
-        self._controls_h = (
-            _H_ROW_SELECT       # logo + x/y/color selects
-            + _H_ROW_SLIDER     # alpha / size / split sliders
-            + _H_ROW_CHECKBOX   # raw + trap/fov checkboxes (same row)
-            + (_H_ROW_OVERLAY if _has_overlay else 0)  # overlay row (if present)
-        )
-
-        # Derive side-figure height so both columns share the same total height.
-        #
-        # Left  total = _controls_h + height
-        # Right total = _H_TEXT_INFO + _H_HIST + n_side × (_H_PANEL_CTRL + figs_height)
-        #
-        # Setting Left == Right and solving:
-        #   figs_height = (_controls_h + height - _H_TEXT_INFO - _H_HIST) // n_side
-        #                 - _H_PANEL_CTRL
-        #
-        # Falls back to height // 3 when no side panels are defined.
-        n_side = len(side_cols)
-        hist_h = _H_HIST if compute_hists else 0
-        if n_side > 0:
-            self._figs_height = max(
-                80,
-                (self._controls_h + height - _H_TEXT_INFO - hist_h) // n_side
-                - _H_PANEL_CTRL,
-            )
-        else:
-            self._figs_height = height // 3
 
         # ── 3. Build everything ───────────────────────────────────────────────
         self._build_figures()
@@ -299,9 +264,11 @@ class TrappyCore:
         """Create ``self.fig`` (main), ``self.hist_figs`` (histogram row),
         and ``self.side_figs`` (side panels)."""
 
+        # Square main figure that scales with the width of the left column.
         self.fig = figure(
-            width=self._width,
-            height=self._height,
+            sizing_mode="scale_width",
+            aspect_ratio=1,
+            min_width=_MIN_COL_WIDTH,
             title="trappytv",
             tools=_MAIN_TOOLS,
             x_axis_label="x",
@@ -331,10 +298,10 @@ class TrappyCore:
         # Histogram figures — created only when compute_hists=True.
         # One figure per _hist_col; width divides the right-column budget equally.
         if self._compute_hists and self._hist_specs:
-            hist_w = max(80, self._figs_width // max(1, len(self._hist_specs)))
             self.hist_figs: list = [
                 figure(
-                    width=hist_w,
+                    sizing_mode="stretch_width",
+                    min_width=80,
                     height=_H_HIST,
                     title=spec["title"],
                     toolbar_location=None,
@@ -347,8 +314,8 @@ class TrappyCore:
 
         self.side_figs: list = [
             figure(
-                width=self._figs_width,
-                height=self._figs_height,
+                sizing_mode="stretch_both",
+                min_height=_MIN_SIDE_H,
                 title="",
                 tools=_SIDE_TOOLS,
                 output_backend="webgl",
@@ -395,10 +362,10 @@ class TrappyCore:
         """Create alpha, size, and split sliders. Callbacks are wired later by
         _wire_style_sliders(), called from _finalize() after real renderers exist."""
         self.alpha_slider = Slider(
-            start=0.0, end=1.0, value=0.4, step=0.05, title="Alpha", width=250
+            start=0.0, end=1.0, value=0.4, step=0.05, title="Alpha", sizing_mode="stretch_width"
         )
         self.size_slider = Slider(
-            start=0.001, end=20, value=0.1, step=0.1, title="Size", width=250
+            start=0.001, end=20, value=0.1, step=0.1, title="Size", sizing_mode="stretch_width"
         )
         self.split_slider = Slider(
             start=0,
@@ -406,7 +373,7 @@ class TrappyCore:
             value=0,
             step=1,
             title="Split",
-            width=250,
+            sizing_mode="stretch_width",
         )
 
     def _wire_style_sliders(self) -> None:
@@ -444,9 +411,9 @@ class TrappyCore:
         x0 = self.default_xycols[0] if self.default_xycols[0] in self.columns else self.columns[0]
         y0 = self.default_xycols[1] if self.default_xycols[1] in self.columns else self.columns[0]
 
-        self.x_select     = Select(title="X",     value=x0,            options=self.columns, width=200)
-        self.y_select     = Select(title="Y",     value=y0,            options=self.columns, width=200)
-        self.color_select = Select(title="Color", value=default_color, options=self.columns, width=200)
+        self.x_select     = Select(title="X",     value=x0,            options=self.columns, sizing_mode="stretch_width")
+        self.y_select     = Select(title="Y",     value=y0,            options=self.columns, sizing_mode="stretch_width")
+        self.color_select = Select(title="Color", value=default_color, options=self.columns, sizing_mode="stretch_width")
 
     def _build_side_selects(self) -> None:
         """
@@ -461,7 +428,7 @@ class TrappyCore:
                 title="",
                 value=default_val,
                 options=self.columns,
-                width=int(self._figs_width/4),
+                sizing_mode="stretch_width",
             )
             self.side_selects.append(sel)
 
@@ -509,7 +476,7 @@ class TrappyCore:
                 f'<img src="{_LOGO_URL}" '
                 'style="width:90px;height:35px;;display:block;margin-top:8px;">'
             ),
-            width=64,
+            width=95,
             height=35,
         )
 
@@ -552,17 +519,16 @@ class TrappyCore:
         These ARE interactive (JS callbacks wired in _wire_side_style_sliders).
         Values update each panel's scatter glyph live without a Python round-trip.
         """
-        half = self._figs_width // 2 - 4
         self.side_size_sliders:  list = []
         self.side_alpha_sliders: list = []
         for _, label in self.side_cols:
             self.side_size_sliders.append(
                 Slider(start=0.001, end=20, value=3.0, step=0.1,
-                       title="Size", width=int(half/2))
+                       title="Size", sizing_mode="stretch_width")
             )
             self.side_alpha_sliders.append(
                 Slider(start=0.0, end=1.0, value=0.4, step=0.05,
-                       title="Alpha", width=int(half/2))
+                       title="Alpha", sizing_mode="stretch_width")
             )
 
     def _wire_side_style_sliders(self) -> None:
@@ -608,14 +574,13 @@ class TrappyCore:
             self.overlay_size_slider  = None
             self.overlay_alpha_slider = None
             return
-        half = self._figs_width // 2 - 4
         self.overlay_size_slider = Slider(
             start=0.001, end=20, value=3.0, step=0.1,
-            title="Overlay size", width=int(half/2),
+            title="Overlay size", sizing_mode="stretch_width",
         )
         self.overlay_alpha_slider = Slider(
             start=0.0, end=1.0, value=0.5, step=0.05,
-            title="Overlay alpha", width=int(half/2),
+            title="Overlay alpha", sizing_mode="stretch_width",
         )
 
     def _wire_overlay_sliders(self) -> None:
@@ -833,8 +798,7 @@ class TrappyCore:
         """
         self.text_info = Div(
             text="<b>trappytv</b> — no view loaded",
-            width=self._figs_width,
-            height=_H_TEXT_INFO,
+            sizing_mode="stretch_width",
             styles={"font-size": "13px", "line-height": "1.5",
                     "padding": "6px 8px", "overflow": "hidden"},
         )
@@ -885,31 +849,46 @@ class TrappyCore:
         Row N : [select  size_slider  alpha_slider]  ← per side panel
                 fig                                   ← per side panel
         """
-        # ── Left column ───────────────────────────────────────────────────────
+        def stretch_row(*children):
+            return row(*children, sizing_mode="stretch_width")
+
+        # ── Left column: controls above a square main figure ─────────────────
         left = [
-            row(self.logo_div, Spacer(width=20), self.x_select, self.y_select, self.color_select),
-            row(self.alpha_slider, self.size_slider, self.split_slider),
-            row(self.raw_checkboxes, self.trap_fov_checkboxes, self.fov_select),
+            stretch_row(self.logo_div, self.x_select, self.y_select, self.color_select),
+            stretch_row(self.alpha_slider, self.size_slider, self.split_slider),
+            stretch_row(self.raw_checkboxes, self.trap_fov_checkboxes, self.fov_select),
         ]
         if self.checkboxes is not None:
             overlay_row_widgets = [self.checkboxes]
             if self.overlay_size_slider is not None:
                 overlay_row_widgets += [self.overlay_size_slider, self.overlay_alpha_slider]
-            left.append(row(*overlay_row_widgets))
+            left.append(stretch_row(*overlay_row_widgets))
         left.append(self.fig)
 
-        # ── Right column ──────────────────────────────────────────────────────
+        # ── Right column: info, histograms, then side panels sharing the rest ─
         right: list = [self.text_info]
         if self.hist_figs:
-            right.append(row(*self.hist_figs))
+            right.append(stretch_row(*self.hist_figs))
         for size_sl, alpha_sl, sel, fig in zip(
             self.side_size_sliders, self.side_alpha_sliders,
             self.side_selects, self.side_figs,
         ):
-            right.append(row(sel, size_sl, alpha_sl))
-            right.append(fig)
+            right.append(column(
+                stretch_row(sel, size_sl, alpha_sl), fig,
+                sizing_mode="stretch_both",
+            ))
 
-        self.layout = row(column(*left), column(*right))
+        left_col = column(
+            *left, sizing_mode="stretch_width", min_width=_MIN_COL_WIDTH,
+            stylesheets=[InlineStyleSheet(css=_FIT_VIEWPORT_CSS)],
+        )
+        if self._max_size is not None:
+            left_col.max_width = self._max_size
+        right_col = column(*right, sizing_mode="stretch_both", min_width=_MIN_COL_WIDTH)
+        self.layout = row(
+            left_col, right_col,
+            sizing_mode="stretch_width", stylesheets=[InlineStyleSheet(css=_WRAP_ROW_CSS)],
+        )
 
     # ── Shared renderer helpers ───────────────────────────────────────────────
 

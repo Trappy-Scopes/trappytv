@@ -45,9 +45,9 @@ class TrappyTV(TrappyCore):
     ----------
     cell : object
         Cell data container (see TrappyCore for details).
-    width, height : int
-        Main figure pixel dimensions. The right column width and side-panel
-        heights are derived automatically (see TrappyCore for the formulae).
+    width, height : int, optional
+        Largest size in pixels of the square main figure. By default it is as
+        large as fits the browser window; the rest of the layout follows.
     default_xycols : sequence of str
         Default [x_col, y_col] used when xycols is not passed to a view method.
     filtered_columns : dict
@@ -71,8 +71,8 @@ class TrappyTV(TrappyCore):
     def __init__(
         self,
         cell,
-        width: int = 1000,
-        height: int = 1000,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
         default_xycols: Sequence[str] = ("x_unrefined", "y_unrefined"),
         filtered_columns: dict = {
             "filtered":      ["xf",     "yf"    ],
