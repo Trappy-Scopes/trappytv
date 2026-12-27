@@ -1,0 +1,5 @@
+.env
+secrets/*
+!secrets/credentials.example.json
+trappytv/
+analysis/

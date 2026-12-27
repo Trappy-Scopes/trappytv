@@ -28,6 +28,7 @@ from bokeh.palettes import Category20, Turbo256
 from bokeh.transform import transform
 from bokeh.models import LinearColorMapper
 from .trappycore import TrappyCore, _DEFAULT_SIDE_COLS
+from .serving import ServerViews
 
 HoverBuilder = Callable[[Sequence[str]], Sequence[Tuple[str, str]]]
 
@@ -37,7 +38,7 @@ _OVERLAY_PALETTE = ["#e41a1c", "#377eb8", "#4daf4a", "#984ea3", "#ff7f00"]
 _OVERLAY_MARKERS = ["square", "triangle", "diamond", "hex", "star"]
 
 
-class TrappyTV(TrappyCore):
+class TrappyTV(ServerViews, TrappyCore):
     """
     Interactive Bokeh visualisation widget for Trappy-Scopes trajectory data.
 
@@ -45,9 +46,9 @@ class TrappyTV(TrappyCore):
     ----------
     cell : object
         Cell data container (see TrappyCore for details).
-    width, height : int
-        Main figure pixel dimensions. The right column width and side-panel
-        heights are derived automatically (see TrappyCore for the formulae).
+    width, height : int, optional
+        Largest size in pixels of the square main figure. By default it is as
+        large as fits the browser window; the rest of the layout follows.
     default_xycols : sequence of str
         Default [x_col, y_col] used when xycols is not passed to a view method.
     filtered_columns : dict
@@ -71,8 +72,8 @@ class TrappyTV(TrappyCore):
     def __init__(
         self,
         cell,
-        width: int = 1000,
-        height: int = 1000,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
         default_xycols: Sequence[str] = ("x_unrefined", "y_unrefined"),
         filtered_columns: dict = {
             "filtered":      ["xf",     "yf"    ],
@@ -114,6 +115,10 @@ class TrappyTV(TrappyCore):
         # _hist_bin_info_js holds global bin edges (computed once from full df)
         # used by the JS selection and split-slider callbacks.
         self._hist_bin_info_js: dict = {}
+
+        # Server mode only (a cell from CellSet.as_cell): Python callbacks.
+        if self.loader is not None:
+            self._init_server()
 
     # ── Overlay clear / render / wire ─────────────────────────────────────────
 
@@ -161,6 +166,12 @@ class TrappyTV(TrappyCore):
         if self.checkboxes is not None:
             self.checkboxes.labels = [v[0] for v in valid]
             self.checkboxes.active = []   # overlays start hidden; raw_checkboxes are the only defaults
+
+        # Server mode: an atlas without overlay columns gets no overlay controls.
+        if self.loader is not None:
+            for w in (self.checkboxes, self.overlay_size_slider, self.overlay_alpha_slider):
+                if w is not None:
+                    w.visible = bool(valid)
 
         self.overlay_renderers = []
         self.overlay_sources   = []
@@ -331,15 +342,15 @@ class TrappyTV(TrappyCore):
             # Fall back to the side_cols default, then skip if neither exists.
             sel_val = (
                 self.side_selects[i].value
-                if i < len(self.side_selects) and self.side_selects[i].value in self.df.columns
+                if i < len(self.side_selects) and self.side_selects[i].value in self.columns
                 else y_col_default
             )
-            y_col = sel_val if sel_val in self.df.columns else y_col_default
+            y_col = sel_val if sel_val in self.columns else y_col_default
 
             fig.xaxis.axis_label = frame_col
             fig.yaxis.axis_label = y_col
 
-            if y_col not in self.df.columns:
+            if y_col not in self.columns:
                 continue
 
             if (background_df is not None
@@ -499,15 +510,12 @@ class TrappyTV(TrappyCore):
         self.split_slider.value = slider_idx
         self.split_slider.title = f"Split ({initial_split_val})"
 
-        initial_df = (
-            self.df[self.df["split"] == initial_split_val]
-            if "split" in self.df.columns
-            else self.df
-        )
+        initial_df = self._split_frame(initial_split_val)
 
         # full_source: all splits -- never mutated; used by the JS split callback.
         # display_source (self.source): the currently visible split; rewritten by JS.
-        self.full_source = ColumnDataSource(self.df)
+        # Server mode sends one split only; the slider reloads it on the server.
+        self.full_source = ColumnDataSource(self.df) if self.loader is None else None
         self.source      = ColumnDataSource(initial_df)
 
         # ── Main trajectory glyphs ────────────────────────────────────────────
@@ -542,7 +550,12 @@ class TrappyTV(TrappyCore):
         # The slider value is an index (0...N-1); we look up the actual split value.
         # After filtering the main source, the same filtered dict (nd) is reused
         # to update every overlay source -- no extra per-overlay loop needed.
-        split_cb = CustomJS(
+        if self.loader is not None:
+            self._serve_split(self._split_view_updater(
+                frame_col, overlay_xcols, overlay_ycols, hist_sources, bin_info,
+                title=lambda v: f"trappytv \u2014 {self.scopeid} \u2014 split {v}",
+            ))
+        split_cb = None if self.loader is not None else CustomJS(
             args=dict(
                 full_source=self.full_source,
                 display_source=self.source,
@@ -671,6 +684,7 @@ class TrappyTV(TrappyCore):
         line_alpha: float = 0.4,
         line_color: str = "gray",
         hover_columns: Optional[Sequence[str]] = None,
+        interactive_points: int = 20_000,
     ) -> None:
         """
         Render the full trajectory with a sampled interactive scatter.
@@ -686,7 +700,14 @@ class TrappyTV(TrappyCore):
             Step for sub-sampling: every Nth row of self.df.
         xycols : [x_col, y_col], optional
             Overrides default_xycols.
+        interactive_points : int
+            Server mode only: about this many rows go to the browser; the
+            rest is drawn on the server (see serving.py). Ignored in notebooks.
         """
+        if self.loader is not None:
+            return self._view_all_server(sample, xycols, line_alpha, line_color, hover_columns,
+                                         interactive_points)
+
         xycols    = list(xycols or self.default_xycols)
         frame_col = "gframe_"
 
@@ -755,7 +776,9 @@ class TrappyTV(TrappyCore):
         """
         self._clear_renderers()
 
-        prep       = self._prepare_ensemble(xycols, smooth_window, exclude_open)
+        prep       = (self._prepare_ensemble(xycols, smooth_window, exclude_open)
+                      if self.loader is None
+                      else self._prepare_ensemble_split(None, xycols, smooth_window, exclude_open))
         mode_df    = prep["mode_df"]
         frame_col  = prep["frame_col"]
         all_speed  = prep["all_speed"]
@@ -763,7 +786,7 @@ class TrappyTV(TrappyCore):
         init_speed = prep["init_speed"]
 
         # ── Sources ───────────────────────────────────────────────────────────
-        self.full_source    = ColumnDataSource(mode_df)
+        self.full_source    = ColumnDataSource(mode_df) if self.loader is None else None
         self.display_source = ColumnDataSource(initial)
         self.source         = self.display_source
 
@@ -814,7 +837,12 @@ class TrappyTV(TrappyCore):
 
         # ── Split slider callback ─────────────────────────────────────────────
         # BUG FIX: pass split_values so JS can convert slider index -> real value.
-        split_cb = CustomJS(
+        if self.loader is not None:
+            self._serve_split(self._ensemble_view_updater(
+                xycols, smooth_window, exclude_open,
+                overlay_xcols, overlay_ycols, hist_sources, bin_info,
+            ))
+        split_cb = None if self.loader is not None else CustomJS(
             args=dict(
                 display_source=self.display_source,
                 full_source=self.full_source,
@@ -959,20 +987,7 @@ class TrappyTV(TrappyCore):
         if exclude_open and "trap_open" in mode_df.columns:
             mode_df = mode_df[mode_df["trap_open"] != True]
 
-        max_pairs = int(
-            mode_df[["split", "particle", "scopeid"]]
-            .drop_duplicates()
-            .groupby("split", observed=True)
-            .size()
-            .max()
-        )
-        if max_pairs <= 2:
-            palette = ["#1f77b4", "#ff7f0e"]
-        elif max_pairs <= 20:
-            palette = list(Category20[max(3, max_pairs)])
-        else:
-            step    = max(1, 256 // max_pairs)
-            palette = [Turbo256[i * step] for i in range(max_pairs)]
+        palette = self._ensemble_palette(mode_df)
 
         combos = (
             mode_df[["split", "particle", "scopeid"]]
@@ -987,30 +1002,8 @@ class TrappyTV(TrappyCore):
 
         all_speed: dict = {}
         for split_val, grp in mode_df.groupby("split", observed=True):
-            xs, ys, colors = [], [], []
-            for _, pgrp in grp.groupby(["particle", "scopeid"], sort=False, observed=True):
-                pgrp = pgrp.sort_values(frame_col)
-                fx   = pgrp[xycols[0]].to_numpy(dtype=float)
-                fy   = pgrp[xycols[1]].to_numpy(dtype=float)
-                ft   = pgrp[frame_col].to_numpy(dtype=float)
-
-                dt = np.diff(ft)
-                dt[dt == 0] = np.nan
-
-                raw      = np.sqrt(np.diff(fx) ** 2 + np.diff(fy) ** 2) / dt
-                raw      = np.concatenate([[np.nan], raw])
-                smoothed = (
-                    pd.Series(raw)
-                    .rolling(window=smooth_window, center=True, min_periods=1)
-                    .mean()
-                    .to_numpy()
-                )
-                mask = ~np.isnan(smoothed)
-                xs.append(ft[mask].tolist())
-                ys.append(smoothed[mask].tolist())
-                colors.append(pgrp["color"].iloc[0])
-
-            all_speed[str(int(split_val))] = {"xs": xs, "ys": ys, "colors": colors}
+            all_speed[str(int(split_val))] = self._ensemble_speed_lines(
+                grp, xycols, frame_col, smooth_window)
 
         initial_split = int(mode_df["split"].min())
         initial       = mode_df[mode_df["split"] == initial_split]
@@ -1024,6 +1017,52 @@ class TrappyTV(TrappyCore):
             "initial":       initial,
             "init_speed":    init_speed,
         }
+
+    @staticmethod
+    def _ensemble_palette(mode_df) -> list:
+        """One colour per (particle, scopeid) pair, enough for the busiest split."""
+        max_pairs = int(
+            mode_df[["split", "particle", "scopeid"]]
+            .drop_duplicates()
+            .groupby("split", observed=True)
+            .size()
+            .max()
+        )
+        if max_pairs <= 2:
+            palette = ["#1f77b4", "#ff7f0e"]
+        elif max_pairs <= 20:
+            palette = list(Category20[max(3, max_pairs)])
+        else:
+            step    = max(1, 256 // max_pairs)
+            palette = [Turbo256[i * step] for i in range(max_pairs)]
+        return palette
+
+    @staticmethod
+    def _ensemble_speed_lines(grp, xycols, frame_col: str, smooth_window: int) -> dict:
+        """Rolling-mean speed of every particle in one split, as multi_line data."""
+        xs, ys, colors = [], [], []
+        for _, pgrp in grp.groupby(["particle", "scopeid"], sort=False, observed=True):
+            pgrp = pgrp.sort_values(frame_col)
+            fx   = pgrp[xycols[0]].to_numpy(dtype=float)
+            fy   = pgrp[xycols[1]].to_numpy(dtype=float)
+            ft   = pgrp[frame_col].to_numpy(dtype=float)
+
+            dt = np.diff(ft)
+            dt[dt == 0] = np.nan
+
+            raw      = np.sqrt(np.diff(fx) ** 2 + np.diff(fy) ** 2) / dt
+            raw      = np.concatenate([[np.nan], raw])
+            smoothed = (
+                pd.Series(raw)
+                .rolling(window=smooth_window, center=True, min_periods=1)
+                .mean()
+                .to_numpy()
+            )
+            mask = ~np.isnan(smoothed)
+            xs.append(ft[mask].tolist())
+            ys.append(smoothed[mask].tolist())
+            colors.append(pgrp["color"].iloc[0])
+        return {"xs": xs, "ys": ys, "colors": colors}
 
     def _compute_hist_bin_info(self) -> dict:
         """

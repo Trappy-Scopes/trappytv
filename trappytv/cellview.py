@@ -320,12 +320,21 @@ class CellView:
         """
         df = self.dfs.get("tracks").copy()
         if reliable:
-            df = df[df.postprocess.isin([None, "large_disp"])]
+            if "postprocess" in df.columns:
+                df = df[df.postprocess.isin([None, "large_disp"])]
+            else:
+                self._log("SKIP", "reliable filter: no 'postprocess' column")
 
+        if high_ep_filter and not {speed_col, "ep_unrefined"} <= set(df.columns):
+            self._log("SKIP", f"high_ep_filter: needs '{speed_col}' and 'ep_unrefined' columns")
+            high_ep_filter = False
         if high_ep_filter: ## Excludes splits which are not high-ep-errors
             high_ep = df.groupby("split").apply(lambda g: g[speed_col].median() < g["ep_unrefined"].median())
             df["high_ep_errors"] = df["split"].map(high_ep)
             df = df[~df["high_ep_errors"]]
         if exclude_boundary:
-            df = df[df.r_um < r_um_threshold]
+            if "r_um" in df.columns:
+                df = df[df.r_um < r_um_threshold]
+            else:
+                self._log("SKIP", "exclude_boundary: no 'r_um' column")
         return df

@@ -1,4 +1,3 @@
-from hmac import new
 from scipy.signal import savgol_coeffs, filtfilt
 from copy import deepcopy
 import pandas as pd
@@ -29,7 +28,6 @@ def apply_sg_bf_on_xy(
     new_df[outputs[1]] = savgol_filter_backandforth(df[inputs[1]], window_length=window_length, polyorder=polyorder)
     return new_df
 
-import statsmodels.api as sm
 def hodrick_prescott_on_xy(df:pd.DataFrame, inputs=["xf_3Hz", "yf_3Hz"],
     outputs=["xf_long", "yf_long"],
     lambda_smooth=1e3, include_cycles=False, cycle_outputs=["x_cycle", "y_cycle"],
@@ -39,6 +37,8 @@ def hodrick_prescott_on_xy(df:pd.DataFrame, inputs=["xf_3Hz", "yf_3Hz"],
 
     The filter fails with any NAN value present in the series. Therefore, NANs are checked before interpolation is performed with a filter.
     """
+    import statsmodels.api as sm   # only this filter needs statsmodels
+
     new_df = deepcopy(df[[]])
     x = df[inputs[0]].copy()
     y = df[inputs[1]].copy()

@@ -1,0 +1,12 @@
+# Server stack for the trappytv NAS container. Exact versions: requirements.lock.
+# tables (PyTables) lets pandas read the HDF5 cell sets in row chunks.
+panel
+holoviews
+datashader
+bokeh
+pyarrow
+pandas
+numpy
+h5py
+tables
+pyyaml

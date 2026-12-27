@@ -1,0 +1,28 @@
+# Container Manager project for trappytv-server (see README.md).
+services:
+  trappytv-server:
+    build: .
+    image: trappytv-server:latest
+    container_name: trappytv-server
+    restart: unless-stopped
+    env_file: .env
+    user: "${APP_UID:-1026}:${APP_GID:-100}"
+    mem_limit: 2g
+    memswap_limit: 2g
+    # Kernels without CFS quota (Synology 4.4) refuse `cpus`: there set CPU_LIMIT=0
+    # and pin to two cores with CPUSET=0,1.
+    cpus: ${CPU_LIMIT:-2}
+    cpuset: "${CPUSET:-}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # NAS: 127.0.0.1 only (the DSM reverse proxy is the way in). Other hosts: set BIND_ADDR.
+      - "${BIND_ADDR:-127.0.0.1}:${HOST_PORT:-5006}:5006"
+    volumes:
+      - ${ATLAS_DIR:?set ATLAS_DIR in .env}:/atlases:ro
+      - ${CACHE_DIR:?set CACHE_DIR in .env}:/cache
+      - ./secrets:/secrets:ro
