@@ -32,13 +32,13 @@ WHOLE_VIEW_POINTS = 20_000    # rows sent to the browser in the whole view (hove
 
 atlases = list_atlases()
 picker = pn.widgets.Select(
-    name=f"Atlas ({len(atlases)} under {ATLAS_ROOT})", options=[""] + atlases, width=520,
+    name=f"Atlas ({len(atlases)} under {ATLAS_ROOT})", options=[""] + atlases, width=360,
 )
 open_btn = pn.widgets.Button(name="Open", button_type="primary", align="end")
 view = pn.widgets.RadioButtonGroup(
     options=["Split", "Whole", "Ensemble"], value="Split", disabled=True, align="end",
 )
-all_points = pn.widgets.Checkbox(name="All points interactive", value=False, visible=False, align="end")
+all_points = pn.widgets.Checkbox(name="Hover on all points", value=True, visible=False, align="end")
 status = pn.pane.Markdown("Pick an atlas and press **Open**.", sizing_mode="stretch_width")
 plot_area = pn.Column(sizing_mode="stretch_width")
 state = {"tv": None, "rel": None}
@@ -57,21 +57,19 @@ def show_view(name):
             tv.view_split(split_no=tv.split_no if tv.split_no < len(tv.split_values) else 0)
         elif name == "Whole":
             tv.view_all(sample=1, interactive_points=WHOLE_VIEW_POINTS)   # 1: draw all points
-            if all_points.value:
-                tv.set_all_points_interactive(True)
         else:
             tv.view_ensemble(xycols=("x", "y") if "x" in tv.columns else tv.default_xycols)
     all_points.visible = name == "Whole"
     return time.time() - t0
 
 
-def on_all_points(event):
+def on_all_points(*_):
     """Hover and select on every point (sent to the browser) or on the sample."""
     if state["tv"] is None or view.value != "Whole":
         return
     try:
         with state["tv"].batched():
-            n = state["tv"].set_all_points_interactive(event.new)
+            n = state["tv"].set_all_points_interactive(all_points.value)
         status.object = (f"`{state['rel']}`: " + (
             f"sending all {n:,} points; hover works on every point once they arrive." if n
             else f"hover works on a sample of about {WHOLE_VIEW_POINTS:,} points.") + _mem())
@@ -85,6 +83,9 @@ def on_view(event):
     try:
         dt = show_view(event.new)
         status.object = f"`{state['rel']}`: {event.new.lower()} view in {dt:.1f} s.{_mem()}"
+        if event.new == "Whole" and all_points.value:
+            # Afterwards, so that the plot shows before ~20 MB of points arrive.
+            pn.state.curdoc.add_timeout_callback(on_all_points, 500)
     except Exception as exc:   # show the reason, keep the session
         status.object = f"**Could not show the {event.new.lower()} view:** {exc}"
 

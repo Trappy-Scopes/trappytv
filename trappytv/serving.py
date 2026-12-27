@@ -31,7 +31,7 @@ from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
-from bokeh.events import RangesUpdate
+from bokeh.events import RangesUpdate, Reset
 from bokeh.models import ColumnDataSource, CustomJS
 from bokeh.palettes import Viridis256
 from bokeh.transform import transform
@@ -58,14 +58,16 @@ def _bin_density(vals, bi: dict, frac: bool = False) -> list:
     return top.tolist()
 
 
-def _grow_points(agg: np.ndarray) -> np.ndarray:
+def _grow_points(agg: np.ndarray, at_least: int = 0) -> np.ndarray:
     """Widen each point by 1 or 2 px per side while few pixels are filled.
+
+    ``at_least``: px per side to widen in any case (the Size slider).
 
     Only empty pixels are written, so no point hides another one.
     """
     agg = np.array(agg, dtype=float)
     filled = np.isfinite(agg).mean()
-    for _ in range(2 if filled < 0.01 else 1 if filled < 0.04 else 0):
+    for _ in range(max(at_least, 2 if filled < 0.01 else 1 if filled < 0.04 else 0)):
         for axis in (0, 1):
             src = agg.copy()
             for to, frm in ((slice(1, None), slice(None, -1)), (slice(None, -1), slice(1, None))):
@@ -89,11 +91,16 @@ class ServerViews:
         """
         self._on_split: Optional[Callable[[int], None]] = None
         self._on_ranges: Optional[Callable] = None
+        self._zoom: Optional[tuple] = None     # what the user zoomed to; None: everything
         self._on_xy: Optional[Callable[[], None]] = None
         self._on_color: Optional[Callable[[str], None]] = None
         self.raster_line_renderer = self.raster_points_renderer = None
         self.raster_line_source = self.raster_points_source = None
         self.dense_renderer = self.dense_source = None
+        self.legend_mark = None
+        self.raster_overlays: list = []        # whole view: one dict per overlay
+        self._on_overlays: Optional[Callable[[], None]] = None
+        self._on_size: Optional[Callable[[], None]] = None
 
         def guarded(fn, *args):
             try:
@@ -108,10 +115,21 @@ class ServerViews:
         )
         self.fig.on_event(
             RangesUpdate, lambda event: self._on_ranges and guarded(self._on_ranges, event))
+        # The browser keeps its zoom when the view changes, so remember it in
+        # every view. A reset sends its ranges first and then Reset.
+        self.fig.on_event(RangesUpdate, lambda e: setattr(self, "_zoom", (e.x0, e.x1, e.y0, e.y1)))
+        self.fig.on_event(Reset, lambda e: setattr(self, "_zoom", None))
         for sel in (self.x_select, self.y_select):
             sel.on_change("value", lambda attr, old, new: self._on_xy and guarded(self._on_xy))
         self.color_select.on_change(
             "value", lambda attr, old, new: self._on_color and guarded(self._on_color, new))
+        for slider in (self.size_slider, self.overlay_size_slider):
+            if slider is not None:
+                slider.on_change(
+                    "value_throttled", lambda attr, old, new: self._on_size and guarded(self._on_size))
+        if self.checkboxes is not None:
+            self.checkboxes.on_change(
+                "active", lambda attr, old, new: self._on_overlays and guarded(self._on_overlays))
 
     def batched(self):
         """Context for many model changes at once (wrap view_* calls in it).
@@ -125,12 +143,15 @@ class ServerViews:
     def _clear_renderers(self) -> None:
         if self.loader is not None:
             self._on_split = self._on_ranges = self._on_xy = self._on_color = None
+            self._on_overlays = self._on_size = None
             for r in (self.raster_line_renderer, self.raster_points_renderer,
-                      self.dense_renderer):
+                      self.dense_renderer, self.legend_mark, *(o["renderer"] for o in self.raster_overlays)):
                 if r is not None and r in self.fig.renderers:
                     self.fig.renderers.remove(r)
             self.raster_line_renderer = self.raster_points_renderer = None
             self.dense_renderer = self.dense_source = None
+            self.raster_overlays = []
+            self.legend_mark = None
         super()._clear_renderers()
 
     def _serve_split(self, updater: Callable[[int], None]) -> None:
@@ -295,6 +316,7 @@ class ServerViews:
         w, h = self._plot_px("inner_width"), self._plot_px("inner_height")
         w, h = max(min(w, 2000), 50), max(min(h, 2000), 50)
         canvas = ds.Canvas(plot_width=w, plot_height=h, x_range=(x0, x1), y_range=(y0, y1))
+        self._shown = (x0, x1, y0, y1)
         frame = {"image": [], "x": [x0], "y": [y0], "dw": [x1 - x0], "dh": [y1 - y0]}
 
         path = self._raster_path
@@ -307,11 +329,12 @@ class ServerViews:
             img = self._rgba(g, g, g, np.where(wide, round(255 * self._path_alpha), 0))
             self.raster_line_source.data = dict(frame, image=[img])
         else:
-            self.raster_line_source.data = dict(frame, image=[])
+            self.raster_line_source.data = {k: [] for k in (*frame, "image")}
 
         pts = self._raster_points
         if pts is not None and len(pts):
-            agg = _grow_points(canvas.points(pts, "x", "y", agg=ds.last("c")).data)
+            agg = _grow_points(canvas.points(pts, "x", "y", agg=ds.last("c")).data,
+                               at_least=self._point_growth())
             mapper = self.color_mapper
             lo, hi = float(mapper.low), float(mapper.high)
             pal = np.array([int(c[1:], 16) for c in Viridis256], dtype=np.uint32)
@@ -322,7 +345,33 @@ class ServerViews:
                              np.where(np.isfinite(agg), round(255 * 0.6), 0))
             self.raster_points_source.data = dict(frame, image=[img])
         else:
-            self.raster_points_source.data = dict(frame, image=[])
+            self.raster_points_source.data = {k: [] for k in (*frame, "image")}
+
+        # Overlays (filtered, denoised, ...): every point and the line through
+        # them, for the ones that are switched on.
+        active = set(self.checkboxes.active) if self.checkboxes is not None else set()
+        for i, ov in enumerate(self.raster_overlays):
+            if i not in active:
+                if ov["source"].data["image"]:
+                    ov["source"].data = {k: [] for k in (*frame, "image")}
+                continue
+            if ov["frame"] is None:
+                ov["frame"] = pd.DataFrame({"x": self._column(ov["x"]), "y": self._column(ov["y"]),
+                                            "c": 1.0})
+            line = canvas.line(ov["frame"], "x", "y", agg=ds.any()).data.astype(bool)
+            dots = np.isfinite(_grow_points(
+                canvas.points(ov["frame"], "x", "y", agg=ds.last("c")).data,
+                at_least=self._point_growth(self.overlay_size_slider)))
+            r, g, b = (int(ov["color"][k: k + 2], 16) for k in (1, 3, 5))
+            alpha = np.where(dots, 255, np.where(line, 130, 0))
+            ov["source"].data = dict(frame, image=[self._rgba(r, g, b, alpha)])
+
+    def _point_growth(self, slider=None) -> int:
+        """A size slider's value (px across) as px to add on each side of a point."""
+        return max(0, round((float((slider or self.size_slider).value) - 1) / 2))
+
+    def _reshade(self) -> None:
+        self._shade(*self._shown)
 
     def _raster_from_selects(self, reset_range: bool = True) -> None:
         """Read the columns the images need (X, Y, colour), then draw them."""
@@ -338,7 +387,29 @@ class ServerViews:
         if reset_range and ok.any():
             self._raster_range = (float(x[ok].min()), float(x[ok].max()),
                                   float(y[ok].min()), float(y[ok].max()))
-        self._shade(*self._raster_range)
+        self._shade(*(self._zoom or self._raster_range))
+
+    def _hide_sample(self, frame_col: str) -> None:
+        """All points are in the image: the browser's sample only shows when selected."""
+        glyph = self.scatter.glyph
+        self.scatter.selection_glyph = glyph.clone(
+            size=5, fill_color="#ff6a00", fill_alpha=0.6, line_alpha=0.0)
+        # The legend's "Points" entry needs a visible marker: one NaN row.
+        mark = self.fig.scatter(
+            "x", "y", source=ColumnDataSource({"x": [np.nan], "y": [np.nan]}),
+            size=5, color=Viridis256[64], alpha=0.6)
+        self.legend_mark = mark
+        for legend in self.fig.legend:
+            for item in legend.items:
+                if self.scatter in item.renderers:
+                    item.renderers = [mark]
+        glyph.update(size=5, fill_alpha=0.0, line_alpha=0.0)
+        # These set the size and the opacity of the sample; the images follow
+        # the sliders instead (see _view_all_server).
+        for slider in (self.size_slider, self.alpha_slider):
+            cbs = slider.js_property_callbacks.get("change:value", [])
+            slider.js_property_callbacks["change:value"] = [
+                cb for cb in cbs if self.scatter not in cb.args.values()]
 
     # ── whole view: every point interactive (optional) ────────────────────────
 
@@ -492,7 +563,16 @@ class ServerViews:
         self.frame_col = frame_col
         self._render_sides(self.source, frame_col=frame_col,
                            background_df=self._side_background(frame_col))
-        self._render_filtered_overlays(sampled_df)
+        # The overlay glyphs draw one NaN row (legend and controls only); the
+        # overlays themselves are images of every point.
+        valid = self._render_filtered_overlays(
+            pd.DataFrame({c: [np.nan] for c in self.columns}))
+        for (_, xc, yc), (line, _) in zip(valid, self.overlay_renderers):
+            src = ColumnDataSource(dict(empty))
+            self.raster_overlays.append({
+                "x": xc, "y": yc, "color": line.glyph.line_color, "frame": None, "source": src,
+                "renderer": self.fig.image_rgba(image="image", x="x", y="y", dw="dw", dh="dh",
+                                                source=src, level="glyph")})
         bin_info = self._compute_hist_bin_info()
         hist_sources = self._render_hists(bin_info, sampled_df)
         # Initial histograms from every sample-th row, as the notebook.
@@ -516,15 +596,29 @@ class ServerViews:
             args=dict(line=self.raster_line_renderer, pts=self.raster_points_renderer),
             code="line.visible = cb_obj.active.includes(0); pts.visible = cb_obj.active.includes(1);",
         ))
-        # The style sliders also set the points image's opacity.
+        # Opacity sliders of the images. Their pixels already carry an alpha.
         self.alpha_slider.js_on_change("value", CustomJS(
-            args=dict(pts=self.raster_points_renderer),
-            code="pts.global_alpha = Math.min(1, cb_obj.value / 0.6);",
+            args=dict(glyph=self.raster_points_renderer.glyph),
+            code="glyph.global_alpha = Math.min(1, cb_obj.value / 0.6);",
         ))
+        if self.raster_overlays:
+            # The glyphs only hold a NaN row here: the sliders drive the images.
+            for slider in (self.overlay_size_slider, self.overlay_alpha_slider):
+                slider.js_property_callbacks.pop("change:value", None)
+            glyphs = [o["renderer"].glyph for o in self.raster_overlays]
+            for g in glyphs:
+                g.global_alpha = min(1.0, float(self.overlay_alpha_slider.value) + 0.3)
+            self.overlay_alpha_slider.js_on_change("value", CustomJS(
+                args=dict(glyphs=glyphs),
+                code="for (const g of glyphs) g.global_alpha = Math.min(1, cb_obj.value + 0.3);",
+            ))
+        if sample == 1:
+            self._hide_sample(frame_col)
 
         self._raster_from_selects()
         self._on_ranges = lambda e: self._shade(e.x0, e.x1, e.y0, e.y1)
         self._on_xy = self._on_xy_change
+        self._on_overlays = self._on_size = self._reshade
         self._on_color = self._on_color_change
 
 

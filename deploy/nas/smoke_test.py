@@ -13,6 +13,15 @@ for rel in sys.argv[1:]:
     for n in range(3):
         t=time.time(); tv._shade(cx-w,cx+w,cy-w,cy+w); print(" zoom redraw",round(time.time()-t,3),"s")
     t=time.time(); tv._shade(x0,x1,y0,y1); print(" full redraw",round(time.time()-t,3),"s")
+    if tv.raster_overlays:
+        tv.checkboxes.active=list(range(len(tv.raster_overlays)))
+        t=time.time(); tv._shade(x0,x1,y0,y1); print(" full redraw with",len(tv.raster_overlays),"overlays",round(time.time()-t,2),"s")
+        t=time.time(); tv._shade(cx-w,cx+w,cy-w,cy+w); print(" zoom redraw with overlays",round(time.time()-t,2),"s")
+        for o in tv.raster_overlays:
+            n=int(np.isfinite(o["frame"].x.to_numpy()).sum()); print("  ",o["x"],n,"points"); assert len(o["frame"])==len(tv.df)
+            assert ((o["source"].data["image"][0]>>24)>0).any()
+        tv.checkboxes.active=[]; tv._shade(x0,x1,y0,y1); assert not any(o["source"].data["image"] for o in tv.raster_overlays)
+        tv.checkboxes.active=[0]             # left on: changing the view must cope
     t=time.time(); n=tv.set_all_points_interactive(True); mb=sum(v.nbytes for v in tv.dense_source.data.values())/1e6
     print(" all points interactive:",n,"points,",round(mb),"MB,",round(time.time()-t,2),"s"); assert n==len(tv.df)
     assert tv.hover.renderers==[tv.dense_renderer]; tv.set_all_points_interactive(False); assert tv.hover.renderers==[tv.scatter]
