@@ -22,7 +22,7 @@ import time
 import panel as pn
 from bokeh.models import InlineStyleSheet
 
-from infra import ATLAS_ROOT, list_atlases, peak_rss_mib, server_busy, served_cell
+from infra import ATLAS_ROOT, CACHE_ROOT, list_atlases, peak_rss_mib, server_busy, served_cell
 from trappytv import TrappyTV
 
 pn.extension()
@@ -39,7 +39,12 @@ view = pn.widgets.RadioButtonGroup(
     options=["Split", "Whole", "Ensemble"], value="Split", disabled=True, align="end",
 )
 all_points = pn.widgets.Checkbox(name="Hover on all points", value=True, visible=False, align="end")
-status = pn.pane.Markdown("Pick an atlas and press **Open**.", sizing_mode="stretch_width")
+try:                                   # written by auto_update.sh: the deployed commit
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")) as f:
+        version = f" (version `{f.read().strip()}`)"
+except OSError:
+    version = ""
+status = pn.pane.Markdown(f"Pick an atlas and press **Open**.{version}", sizing_mode="stretch_width")
 plot_area = pn.Column(sizing_mode="stretch_width")
 state = {"tv": None, "rel": None}
 
@@ -126,16 +131,78 @@ async def on_open(_):
         open_btn.disabled = False
 
 
+# ── Update button ─────────────────────────────────────────────────────────────
+# The container cannot update itself. The button leaves a request in the cache
+# folder; auto_update.sh on the NAS picks it up and writes its progress there.
+UPDATE_REQUEST, UPDATE_STATUS = CACHE_ROOT / "update-request", CACHE_ROOT / "update-status"
+update_btn = pn.widgets.Button(name="Update", align="end", visible=UPDATE_STATUS.exists())
+update_note = pn.pane.Markdown("", sizing_mode="stretch_width", visible=False)
+update = {"asked": 0.0, "poll": None}
+
+
+def update_status():
+    """(time, busy, text) as the updater last wrote it."""
+    try:
+        t, kind, text = UPDATE_STATUS.read_text().strip().split(" ", 2)
+        return int(t), kind == "busy", text
+    except (OSError, ValueError):
+        return 0, False, ""
+
+
+def poll_update():
+    t, busy, text = update_status()
+    waited = time.time() - update["asked"]
+    if t < int(update["asked"]):                       # not picked up yet
+        if waited < 180:
+            return
+        busy, text = False, "The updater on the NAS is not answering"
+        UPDATE_REQUEST.unlink(missing_ok=True)
+    update_note.object = f"**Update:** {text}{' …' if busy else '.'}"
+    if not busy:
+        update["poll"].stop()
+        update_btn.disabled = False
+
+
+def on_update(_):
+    update_btn.disabled = True
+    update_note.visible = True
+    update["asked"] = time.time()
+    try:
+        UPDATE_REQUEST.touch()
+    except OSError as exc:
+        update_note.object = f"**Update:** could not ask for it: {exc}"
+        update_btn.disabled = False
+        return
+    update_note.object = "**Update:** asked; it starts within a minute. The page reloads by itself if there is a new version."
+    update["poll"] = pn.state.add_periodic_callback(poll_update, period=2000)
+
+
+update_btn.on_click(on_update)
+# The new version starts in a new container, which ends this session: once the
+# server has been away and is back, reload.
+update_btn.js_on_click(code="""
+if (window.ttvWatch) clearInterval(window.ttvWatch);
+let away = false; const until = Date.now() + 20 * 60 * 1000;
+window.ttvWatch = setInterval(async () => {
+  if (Date.now() > until) { clearInterval(window.ttvWatch); return; }
+  let up = false;
+  try { up = (await fetch('liveness', {cache: 'no-store', signal: AbortSignal.timeout(4000)})).ok; } catch (e) {}
+  if (!up) away = true; else if (away) { clearInterval(window.ttvWatch); window.location.reload(); }
+}, 1000);
+""")
+
 open_btn.on_click(on_open)
 view.param.watch(on_view, "value")
 all_points.param.watch(on_all_points, "value")
 
 pn.Column(
-    pn.Row(
+    pn.FlexBox(                            # wraps, so no control falls off a narrow window
         pn.pane.Markdown("## trappytv", margin=(0, 20, 0, 10)),
-        picker, open_btn, view, all_points,
+        picker, open_btn, view, all_points, update_btn,
         *([] if os.environ.get("LOGIN") == "off" else [pn.pane.HTML('<a href="/logout">Log out</a>', align="end")]),
+        align_items="flex-end", sizing_mode="stretch_width",
     ),
+    update_note,
     status,
     plot_area,
     sizing_mode="stretch_width",

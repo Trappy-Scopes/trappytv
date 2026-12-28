@@ -58,7 +58,14 @@ atlas folder (read-only) ──convert on demand──▶ cache folder on volume
 8. **Check** that `https://<nas-address>:8443` shows the login page. `PUBLIC_ORIGIN` in `.env` must match the address in the browser exactly.
 9. **Later:** point `ATLAS_DIR` at the real atlas folder. For atlases on the institute file server, use File Station → Tools → Mount Remote Folder, or a scheduled copy into a NAS folder.
 
-**Updating safely:** `sudo sh deploy.sh <atlas> [<atlas> ...]` builds the new version, runs `smoke_test.py` on those atlases, and switches over only if that passes. Without it:
+**Updating from GitHub automatically:** `sudo sh install_auto_update.sh <atlas> [<atlas> ...]` puts the updater in `../trappytv-updater`, readable by root only. Then, in DSM: Control Panel > Task Scheduler > Create > Scheduled Task > User-defined script, user `root`, every minute, command `sh /volume1/docker/trappytv-updater/auto_update.sh`. It looks at GitHub every 5 minutes, or within a minute of pressing **Update** on the page. Each new commit on the `nas-server` branch is built and tested, and replaces the running version only if the test passes. The first page shows the deployed version; `update.log`, `build.log` and `test.log` in that folder say what happened.
+
+- Everyone who can push to that branch can run code in the container. They cannot change the container's access to the NAS: `compose.yaml`, `Dockerfile` and the updater come from the NAS's own copies. After changing one of them, copy the files to the NAS and run the install again.
+- Anyone who can open the page can press **Update**; it only installs what is already on the branch.
+- The switch closes open sessions; reload the page to get the new version.
+- To stop updates, disable the task. To go back, revert the commit on GitHub.
+
+**Updating by hand, safely:** `sudo sh deploy.sh <atlas> [<atlas> ...]` builds the new version, runs `smoke_test.py` on those atlases, and switches over only if that passes. Without it:
 
 **Updating:** Container Manager → the project → Stop → Build → Start. From a shell instead:
 ```
